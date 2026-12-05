@@ -1,6 +1,7 @@
 import json
 import argparse
 from contextlib import suppress
+import select
 import socket
 import sys
 import threading
@@ -61,11 +62,17 @@ def show_board(board):
 
 
 class Client:
-    def __init__(self, sock):
+    def __init__(self, sock, alias):
         self.sock = sock
         self.player = None
         self.turn = None
         self.send_lock = threading.Lock()
+        self.alias = alias
+        self.paused = False
+        self.prompting = False
+        self.prompt_lock = threading.Lock()
+        self.rematch_pending = threading.Event()
+        self.closed = threading.Event()
 
     def send(self, kind, **payload):
         with self.send_lock:
@@ -78,11 +85,17 @@ class Client:
             self.sock.shutdown(socket.SHUT_WR)
 
     def prompt_move(self):
-        while True:
+        print("Enter your move (row col), or q to quit: ", end="", flush=True)
+        while not self.closed.is_set():
+            ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+            if not ready or self.closed.is_set():
+                continue
             try:
-                move = input("Enter your move (row col), or q to quit: ")
+                move = input()
             except EOFError:
-                move = "q"
+                with suppress(OSError):
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                return
             if move.strip().lower() == "q":
                 self.quit()
                 return
@@ -93,32 +106,88 @@ class Client:
                     "Invalid input. Please enter row and column numbers "
                     "separated by a space."
                 )
+                print(
+                    "Enter your move (row col), or q to quit: ",
+                    end="", flush=True
+                )
                 continue
-            with suppress(OSError):
-                self.send("MOVE", row=row, col=col)
+            with self.prompt_lock:
+                self.prompting = False
+                if self.paused or self.turn != self.player:
+                    print("Move ignored while waiting for the game to resume.")
+                    return
+                with suppress(OSError):
+                    self.send("MOVE", row=row, col=col)
             return
 
     def prompt_if_turn(self):
-        if self.turn == self.player and self.player is not None:
-            print("It's your turn.")
-            threading.Thread(target=self.prompt_move, daemon=True).start()
-        elif self.turn:
-            print("Waiting for opponent to make a move...")
+        with self.prompt_lock:
+            if self.paused:
+                print("Waiting for disconnected player to reconnect...")
+            elif self.turn == self.player and self.player is not None:
+                if not self.prompting:
+                    self.prompting = True
+                    print("It's your turn.")
+                    threading.Thread(target=self.prompt_move, daemon=True).start()
+            elif self.turn:
+                print("Waiting for opponent to make a move...")
+
+    def prompt_rematch(self):
+        print("Would you like a rematch? (y/n): ", end="", flush=True)
+        while self.rematch_pending.is_set():
+            # Poll terminal input so a declined rematch can close the client.
+            ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+            if not ready or not self.rematch_pending.is_set():
+                continue
+            try:
+                choice = input()
+            except EOFError:
+                choice = "n"
+            choice = choice.strip().lower()
+            if choice in {"y", "n"}:
+                self.rematch_pending.clear()
+                if choice == "y":
+                    print("Waiting for opponent's response...")
+                with suppress(OSError):
+                    self.send("REMATCH", accept=choice == "y")
+                return
+            print("Please enter y or n: ", end="", flush=True)
 
     def play(self):
-        self.send("CONNECT", alias="Player")
+        self.send("CONNECT", alias=self.alias)
         for frame in read_frames(self.sock):
             message = decode_message(frame)
             kind = message["msg_type"]
             payload = message["payload"]
-            if kind in {"LOBBY_WAIT", "GAME_START"}:
+            if kind in {"LOBBY_WAIT", "GAME_START", "STATE_RESUME"}:
                 self.player = payload["assigned_id"]
                 print(f"You are {self.player} ({payload['symbol']}).")
             if kind == "LOBBY_WAIT":
                 print(payload["message"])
-            elif kind in {"GAME_START", "STATE_UPDATE"}:
+            elif kind in {
+                "GAME_START", "STATE_UPDATE", "STATE_RESUME",
+                "PLAYER_DISCONNECTED"
+            }:
+                with self.prompt_lock:
+                    self.turn = payload["current_turn"]
+                    self.paused = (
+                        kind == "PLAYER_DISCONNECTED"
+                        or payload.get("paused", False)
+                    )
+                if kind == "STATE_RESUME":
+                    print("STATE_RESUME: Game state restored.")
+                elif kind == "PLAYER_DISCONNECTED":
+                    print(
+                        f"{payload['disconnected_id']} disconnected. "
+                        f"Waiting up to {payload['grace_seconds']} seconds."
+                    )
                 show_board(payload["board"])
-                self.turn = payload["current_turn"]
+                scores = payload["scores"]
+                print(
+                    f"Scores: Player_1: {scores['Player_1']}, "
+                    f"Player_2: {scores['Player_2']}"
+                )
+                print(f"Current turn: {self.turn}")
                 self.prompt_if_turn()
             elif kind == "ERROR":
                 print(f"[ERROR] {payload['message']}", file=sys.stderr)
@@ -126,6 +195,9 @@ class Client:
                     return 1
                 self.prompt_if_turn()
             elif kind == "GAME_OVER":
+                with self.prompt_lock:
+                    self.turn = None
+                    self.paused = True
                 show_board(payload["board"])
                 winner = payload["winner_id"]
                 if winner is None:
@@ -141,6 +213,13 @@ class Client:
                     f"Final scores: Player_1: {scores['Player_1']}, "
                     f"Player_2: {scores['Player_2']}"
                 )
+                if payload["result"] == "forfeit":
+                    return 0
+                self.rematch_pending.set()
+                threading.Thread(target=self.prompt_rematch, daemon=True).start()
+            elif kind == "REMATCH_DECLINED":
+                self.rematch_pending.clear()
+                print(payload["message"])
                 return 0
         print("Connection closed.")
         return 0
@@ -156,7 +235,20 @@ def main():
         "-p", required=True, type=parse_port, dest="port",
         help="Server port number (1024-65535)"
     )
+    parser.add_argument(
+        "-a", "--alias", help="Unique player alias"
+    )
     args = parser.parse_args()
+
+    try:
+        alias = args.alias
+        if alias is None:
+            alias = input("Enter your player alias: ")
+        alias = alias.strip()
+    except (EOFError, KeyboardInterrupt):
+        return 1
+    if not alias:
+        parser.error("Player alias must not be empty")
 
     try:
         server_ip = socket.gethostbyname(args.hostname)
@@ -176,13 +268,20 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.connect((server_ip, args.port))
             print(f"Connected to server at {server_ip}:{args.port}")
-            client = Client(sock)
+            client = Client(sock, alias)
             try:
                 return client.play()
             except KeyboardInterrupt:
-                client.quit()
-                print("\nLeft the game")
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                print(
+                    "\nDisconnected. Reconnect with the same alias "
+                    "within 60 seconds."
+                )
                 return 0
+            finally:
+                client.closed.set()
+                client.rematch_pending.clear()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"[ERROR] Connection or protocol error: {exc}", file=sys.stderr)
         return 1

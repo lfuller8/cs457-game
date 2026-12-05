@@ -1,9 +1,12 @@
+
 import argparse
 import json
 from contextlib import suppress
 import socket
 import threading
 import time
+
+RECONNECT_DELAY = 60
 
 FIELDS = {"msg_type", "player_id", "payload", "timestamp"}
 SYMBOLS = {"Player_1": "X", "Player_2": "O"}
@@ -69,6 +72,10 @@ class Game:
         self.board = [""] * 9
         self.turn = "Player_1"
         self.state = "WAITING_FOR_PLAYERS"
+        self.aliases = {}
+        self.disconnected = {}
+        self.scores = {player: 0 for player in SYMBOLS}
+        self.rematch_votes = set()
 
     @staticmethod
     def send(sock, msg_type, **payload):
@@ -81,14 +88,55 @@ class Game:
     def error(self, sock, code, msg):
         self.send(sock, "ERROR", code=code, message=msg)
 
-    def join(self, sock):
+    def game_state(self):
+        return {
+            "board": self.board,
+            "current_turn": self.turn,
+            "scores": self.scores
+        }
+
+    def broadcast_state(self, kind):
+        failed = []
+        for player, connection in self.player.items():
+            if connection is not None and not self.send(
+                connection, kind, assigned_id=player,
+                symbol=SYMBOLS[player], paused=bool(self.disconnected),
+                **self.game_state()
+            ):
+                failed.append(connection)
+        for connection in failed:
+            self.leave(connection, "connection_lost")
+
+    def join(self, sock, alias):
+        if alias in self.aliases:
+            player = self.aliases[alias]
+            if self.player[player] is not None:
+                self.error(sock, "ALIAS_IN_USE", "Alias is already connected")
+                return False
+
+            timer = self.disconnected.pop(player)
+            timer.cancel()
+            self.player[player] = sock
+            if self.disconnected:
+                self.state = "TEMPORARILY_DISCONNECTED"
+            else:
+                self.state = "PLAYER_TURN"
+            print(
+                f"{player} ({alias}) reconnected. STATE_RESUME: "
+                f"board={self.board}, scores={self.scores}, turn={self.turn}",
+                flush=True
+            )
+            self.broadcast_state("STATE_RESUME")
+            return sock in self.player.values()
+
         if len(self.player) >= 2:
             self.error(sock, "ROOM_FULL", "Game is full")
             return False
 
         player = "Player_2" if self.player else "Player_1"
         self.player[player] = sock
-        print(f"{player} joined as {SYMBOLS[player]}.", flush=True)
+        self.aliases[alias] = player
+        print(f"{player} ({alias}) joined as {SYMBOLS[player]}.", flush=True)
 
         if player == "Player_1":
             return self.send(
@@ -97,16 +145,10 @@ class Game:
             )
 
         self.state = "GAME_START"
-        for player, connection in self.player.items():
-            if not self.send(
-                connection, "GAME_START", assigned_id=player,
-                symbol=SYMBOLS[player], board=self.board,
-                current_turn=self.turn
-            ):
-                self.cleanup()
-                return False
-        self.state = "PLAYER_TURN"
-        return True
+        self.broadcast_state("GAME_START")
+        if self.state == "GAME_START":
+            self.state = "PLAYER_TURN"
+        return sock in self.player.values()
 
     def move(self, player, sock, payload):
         if self.state != "PLAYER_TURN":
@@ -152,46 +194,125 @@ class Game:
 
         self.turn = OPPONENT[player]
         self.state = "PLAYER_TURN"
-        for connection in self.player.values():
-            if not self.send(
-                connection, "STATE_UPDATE", board=self.board,
-                current_turn=self.turn
-            ):
-                self.leave(connection, "connection_lost")
-                break
+        self.broadcast_state("STATE_UPDATE")
 
     def finish(self, result, winner, reason, departing=None):
         self.state = "GAME_OVER"
-        scores = {player: int(player == winner) for player in SYMBOLS}
+        if winner is not None:
+            self.scores[winner] += 1
+        scores = self.scores
         print(
             f"Game over: {result}. Winner: {winner}. Scores: {scores}.",
             flush=True
         )
+        failed = False
         for connection in self.player.values():
-            if connection is not departing:
-                self.send(
+            if connection is not None and connection is not departing:
+                if not self.send(
                     connection, "GAME_OVER", result=result,
                     winner_id=winner, reason=reason,
                     board=self.board, scores=scores
-                )
+                ):
+                    failed = True
+        if result == "forfeit":
+            self.cleanup()
+        elif failed:
+            self.end_rematch("A player disconnected. Session ended.")
+
+    def rematch(self, player, sock, payload):
+        if self.state != "GAME_OVER":
+            self.error(sock, "INVALID_STATE", "Game is not over")
+            return
+        if payload.keys() != {"accept"} or type(payload["accept"]) is not bool:
+            self.error(sock, "MALFORMED_MESSAGE", "REMATCH needs a boolean accept")
+            return
+        if not payload["accept"]:
+            self.end_rematch("Rematch declined. Session ended.")
+            return
+
+        self.rematch_votes.add(player)
+        if len(self.rematch_votes) == 2:
+            self.board = [""] * 9
+            self.turn = "Player_1"
+            self.rematch_votes.clear()
+            self.state = "GAME_START"
+            print("Rematch started.", flush=True)
+            self.broadcast_state("GAME_START")
+            if self.state == "GAME_START":
+                self.state = "PLAYER_TURN"
+
+    def end_rematch(self, message):
+        for connection in self.player.values():
+            if connection is not None:
+                self.send(connection, "REMATCH_DECLINED", message=message)
         self.cleanup()
 
     def cleanup(self):
         self.state = "CLEANUP"
+        for timer in self.disconnected.values():
+            timer.cancel()
         for connection in self.player.values():
+            if connection is None:
+                continue
             # Wake the client threads so they can close their sockets.
             with suppress(OSError):
                 connection.shutdown(socket.SHUT_RDWR)
         self.reset()
 
-    def leave(self, sock, reason):
-        for player, connection in self.player.items():
-            if connection is sock:
-                if self.state == "PLAYER_TURN":
-                    self.finish("forfeit", OPPONENT[player], reason, sock)
-                else:
-                    del self.player[player]
+    def expire(self, player, token):
+        with self.lock:
+            timer = self.disconnected.get(player)
+            if timer is None or timer.args[1] is not token:
                 return
+            print(f"{player} reconnect grace period expired.", flush=True)
+            opponent = OPPONENT[player]
+            if self.player.get(opponent) is None:
+                self.cleanup()
+            else:
+                self.finish("forfeit", opponent, "reconnect_timeout")
+
+    def leave(self, sock, reason):
+        player = next(
+            (p for p, conn in self.player.items() if conn is sock), None
+        )
+        if player is None:
+            return
+        if self.state == "WAITING_FOR_PLAYERS":
+            self.reset()
+            return
+        if self.state == "GAME_OVER":
+            self.end_rematch("A player disconnected. Session ended.")
+            return
+        if reason == "player_quit":
+            self.finish("forfeit", OPPONENT[player], reason, sock)
+            return
+
+        self.player[player] = None
+        self.state = "TEMPORARILY_DISCONNECTED"
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+        # Preserve game state while waiting for the player to reconnect.
+        token = object()
+        timer = threading.Timer(
+            RECONNECT_DELAY, self.expire, args=(player, token)
+        )
+        timer.daemon = True
+        self.disconnected[player] = timer
+        timer.start()
+        print(
+            f"{player} TEMPORARILY_DISCONNECTED. Preserving state for "
+            f"{RECONNECT_DELAY} seconds: board={self.board}, "
+            f"scores={self.scores}, turn={self.turn}",
+            flush=True
+        )
+
+        opponent = self.player.get(OPPONENT[player])
+        if opponent is not None and not self.send(
+            opponent, "PLAYER_DISCONNECTED", disconnected_id=player,
+            grace_seconds=RECONNECT_DELAY, **self.game_state()
+        ):
+            self.leave(opponent, "connection_lost")
 
     def handle_message(self, sock, message):
         kind = message["msg_type"]
@@ -204,10 +325,11 @@ class Game:
         if kind == "CONNECT":
             if (claimed_player is not None
                     or payload.keys() != {"alias"}
-                    or not isinstance(payload["alias"], str)):
+                    or not isinstance(payload["alias"], str)
+                    or not payload["alias"].strip()):
                 self.error(sock, "MALFORMED_MESSAGE", "CONNECT needs an alias")
             elif player is None:
-                return self.join(sock)
+                return self.join(sock, payload["alias"].strip())
             else:
                 self.error(
                     sock, "INVALID_STATE", "You are already connected"
@@ -221,6 +343,8 @@ class Game:
             )
         elif kind == "MOVE":
             self.move(player, sock, payload)
+        elif kind == "REMATCH":
+            self.rematch(player, sock, payload)
         elif kind == "DISCONNECT":
             if payload == {"reason": "quit"}:
                 self.leave(sock, "player_quit")
@@ -253,8 +377,8 @@ class Game:
                         joined = sock in self.player.values()
                         if registered and not joined:
                             break
-            except OSError:
-                pass
+            except OSError as e:
+                print(f"Client socket error: {e}", flush=True)
             finally:
                 with self.lock:
                     self.leave(sock, "connection_lost")
