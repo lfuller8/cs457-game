@@ -66,4 +66,4 @@ If a player unexpectedly disconnects, they can reconnect within 60 seconds using
 
 ## Sprint 5 Video Walkthrough
 
-[Download Video Walkthrough](https://github.com/lfuller8/cs457-game/raw/refs/heads/main/sprint_5_video_walkthrough.mp4)
+[Download Video Walkthrough](https://colostate-my.sharepoint.com/:v:/r/personal/lfuller8_colostate_edu/Documents/sprint_5_video_walkthrough.mp4?d=wc5a8fdad626f43ff9d1a9ebdf08d369e&csf=1&web=1&e=6zEXQ4&nav=eyJyZWZlcnJhbEluZm8iOnsicmVmZXJyYWxBcHAiOiJTdHJlYW1XZWJBcHAiLCJyZWZlcnJhbFZpZXciOiJTaGFyZURpYWxvZy1MaW5rIiwicmVmZXJyYWxBcHBQbGF0Zm9ybSI6IldlYiIsInJlZmVycmFsTW9kZSI6InZpZXcifX0%3D)
