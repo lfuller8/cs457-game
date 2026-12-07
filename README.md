@@ -63,3 +63,7 @@ If a player unexpectedly disconnects, they can reconnect within 60 seconds using
 - `docs/` - Contains the project's documentation and Sprint 5 report.
 - `network/` - Contains the CML topology, Wireshark captures, and screenshots.
 - `sprint_5_video_walkthrough.mp4` - Network explanation and gameplay demonstration.
+
+## Sprint 5 Video Walkthrough
+
+[Download Video Walkthrough](https://github.com/lfuller8/cs457-game/raw/refs/heads/main/sprint_5_video_walkthrough.mp4)
